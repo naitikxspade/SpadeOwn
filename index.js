@@ -1,961 +1,528 @@
-const TelegramBot = require("node-telegram-bot-api");
-const mongoose = require("mongoose");
-const axios = require("axios");
-const express = require("express");
-const { formatProxy, testProxy } = require('./proxy.js');
-const { HttpsProxyAgent } = require('https-proxy-agent');
-require("dotenv").config();
+const TelegramBot = require('node-telegram-bot-api');
+const { MongoClient } = require('mongodb');
 
-// Environment variables
-const token = process.env.BOT_TOKEN;
-const mongoUrl = process.env.MONGO_URL;
-const port = process.env.PORT || 3000;
-const adminId = 5291409360; // Your Admin ID
+// ==========================================
+// CONFIGURATION & SETUP
+// ==========================================
+// Railway Environment Variables fetch karega, warna default use karega
+const API_TOKEN = process.env.BOT_TOKEN || '8962692068:AAGlyid0J5PwKsuVeLDr9dMWmNM7Mm94-Ig';
+const ADMIN_ID = process.env.ADMIN_ID || '5585391580';
+const MONGO_URL = process.env.MONGO_URL; // Railway ka MongoDB URL
 
-// Setup Express Health Check Server
-const app = express();
-app.get("/", (req, res) => res.send("Spade CHKR Bot is running gracefully."));
-app.listen(port, "0.0.0.0", () =>
-  console.log(`Health check server listening on port ${port}`),
-);
-
-// Initialize Bot
-const bot = new TelegramBot(token, { polling: true });
-
-// Helper Functions
-function escapeHTML(str) {
-  if (!str) return "";
-  return String(str)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+if (!MONGO_URL) {
+    console.error("❌ ERROR: MONGO_URL nahi mili! Railway variables check karo.");
+    process.exit(1);
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function getRandomProxy(proxies) {
-    if (!proxies || proxies.length === 0) return null;
-    return proxies[Math.floor(Math.random() * proxies.length)];
-}
-
-// Database Setup
-const configSchema = new mongoose.Schema({
-  key: { type: String, default: "main_config" },
-  shopifySiteUrl: String,
+// Bot Initialization (With forced stop for old instances)
+const bot = new TelegramBot(API_TOKEN, { 
+    polling: {
+        params: { drop_pending_updates: true } // Purane atke hue messages ignore karega
+    } 
 });
-const Config = mongoose.model("Config", configSchema);
 
-// Additional Schemas for User and Redeem System
-const userSchema = new mongoose.Schema({
-  chatId: { type: Number, unique: true },
-  firstName: String,
-  joinDate: { type: Date, default: Date.now },
-  credits: { type: Number, default: 0 },
-  planExpiry: { type: Date, default: null },
-  planName: { type: String, default: "Free" },
-  totalChecked: { type: Number, default: 0 },
-  totalApproved: { type: Number, default: 0 },
-  totalDeclined: { type: Number, default: 0 },
-  isBanned: { type: Boolean, default: false },
-  proxies: { type: [String], default: [] },
-});
-const User = mongoose.model("User", userSchema);
+console.log("✅ Bot is running...");
 
-const redeemSchema = new mongoose.Schema({
-  code: { type: String, unique: true },
-  credits: Number,
-  daysValid: Number,
-  planName: String,
-  isUsed: { type: Boolean, default: false },
-  usedBy: Number,
-});
-const Redeem = mongoose.model("Redeem", redeemSchema);
+// ==========================================
+// MONGODB DATABASE SETUP
+// ==========================================
+const client = new MongoClient(MONGO_URL);
+let db, usersCol, configCol;
 
-mongoose
-  .connect(mongoUrl)
-  .then(() => console.log("✅ MongoDB Connected"))
-  .catch((err) => console.error("❌ MongoDB Error:", err));
+async function initDB() {
+    await client.connect();
+    db = client.db('telegramBotDB');
+    usersCol = db.collection('users');
+    configCol = db.collection('config');
 
-process.on("uncaughtException", (err) => console.error(err));
-process.on("unhandledRejection", (reason) => console.error(reason));
-
-// User States
-const userStates = {};
-
-// Ensure User Exists
-async function getUser(chatId, firstName) {
-  let user = await User.findOne({ chatId });
-  if (!user) {
-    user = await User.create({
-      chatId,
-      firstName,
-      credits: 0,
-      planName: "Free",
-    });
-  }
-
-  if (user.planExpiry && new Date() > user.planExpiry) {
-    user.credits = 0;
-    user.planName = "Free";
-    user.planExpiry = null;
-    await user.save();
-  }
-  return user;
-}
-
-// Check & Deduct Credits
-async function deductCredits(user, amount) {
-  if (user.isBanned) return false;
-  if (user.credits >= amount) {
-    user.credits -= amount;
-    user.totalChecked += amount;
-    await user.save();
-    return true;
-  }
-  return false;
-}
-
-// Core Checker Logic
-async function processCard(ccInput, rawProxy, retries = 2) {
-  let result = {
-    cc: escapeHTML(ccInput),
-    isApproved: false,
-    statusText: "𝗗𝗘𝗖𝗟𝗜𝗡𝗘𝗗 ❌",
-    responseText: "DECLINED",
-    brand: "VISA",
-    issuer: "BANK",
-    country: "USA 🇺🇸",
-  };
-
-  // FIX: Added headers and strictly disabled default proxy when using Agent
-  let axiosConfig = { 
-    timeout: 15000, 
-    proxy: false, // <-- Critical fix for HttpsProxyAgent
-    headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36",
-        "Accept": "application/json"
+    // Default Config Set Karna agar pehli baar chal raha ho
+    let config = await configCol.findOne({ _id: 'main' });
+    if (!config) {
+        config = {
+            _id: 'main',
+            prices: { desi: 49, mother: 59, brother: 59, forced: 69, child: 79, all: 149 },
+            links: { desi: '', mother: '', brother: '', forced: '', child: '', all: '' },
+            upi: { id: 'paytm.admin@pty', name: 'ᴀᴅᴍɪɴ' },
+            support: '@AdminSupport',
+            stats: { starts: 0, approvals: 0, rejections: 0 },
+            videos: { welcome: [], after_welcome: [], demo: [] }
+        };
+        await configCol.insertOne(config);
     }
-  };
+    console.log("✅ MongoDB Connected!");
+}
+initDB();
 
-  if (rawProxy) {
-    const formatted = formatProxy(rawProxy);
-    if (formatted) {
-      const agent = new HttpsProxyAgent(formatted);
-      axiosConfig.httpAgent = agent;
-      axiosConfig.httpsAgent = agent;
+// ==========================================
+// UTILITIES & CONSTANTS
+// ==========================================
+const delay = ms => new Promise(res => setTimeout(res, ms));
+
+const categories = {
+    desi: 'ᴅᴇsɪ ᴘᴏʀɴ 720ᴘ',
+    mother: 'ᴍᴏᴛʜᴇʀ sᴏɴ 720ᴘ',
+    brother: 'ʙʀᴏᴛʜᴇʀ sɪsᴛᴇʀ 720ᴘ',
+    forced: 'ꜰᴏʀᴄᴇᴅ ʀᴀᴘᴇ 720ᴘ',
+    child: 'ᴄʜɪʟᴅ ᴘᴏʀɴ 720ᴘ',
+    all: 'ᴀʟʟ ɪɴ ᴏɴᴇ 1444ᴘ'
+};
+
+async function sendCleanMsg(cid, txt, kb = null, mediaUrl = null, is_video = false) {
+    let user = await usersCol.findOne({ id: cid });
+    
+    // Purana Message Delete
+    if (user && user.last_msg_id) {
+        try { await bot.deleteMessage(cid, user.last_msg_id); } catch(e) {}
     }
-  }
-
-  for (let i = 0; i <= retries; i++) {
+    
+    let opts = { parse_mode: 'HTML' };
+    if (kb) opts.reply_markup = kb; // Object hi pass karna hai node-telegram-bot-api mein
+    
+    let sentMsg;
     try {
-      let config = await Config.findOne({ key: "main_config" });
-      let siteUrl = config?.shopifySiteUrl || "https://example.com/";
-      if (!siteUrl.endsWith("/")) siteUrl += "/";
-
-      // If the Railway API supports taking the proxy as a parameter, add it here like: &proxy=${rawProxy}
-      let apiUrl = `https://shopify-api-all-production.up.railway.app/shopify?cc=${encodeURIComponent(ccInput)}&site=${encodeURIComponent(siteUrl)}`;
-      
-      const shopifyRes = await axios.get(apiUrl, axiosConfig);
-      const data = shopifyRes.data || {};
-
-      result.isApproved = data.Status === true;
-      result.statusText = result.isApproved ? "𝗔𝗣𝗣𝗥𝗢𝗩𝗘𝗗 ✅" : "𝗗𝗘𝗖𝗟𝗜𝗡𝗘𝗗 ❌";
-      result.responseText = escapeHTML(data.Response || "DECLINED");
-      
-      // Success, break the retry loop
-      break; 
-    } catch (error) {
-      if (i === retries) {
-        // Log better error mapping for API throttling or failures
-        let errMsg = error.response?.data?.Response || error.response?.statusText || error.message || "API Error";
-        result.responseText = escapeHTML(errMsg);
-      } else {
-        await sleep(2000 * (i + 1)); // Backoff
-      }
-    }
-  }
-
-  const bin = ccInput.substring(0, 6);
-  try {
-    const binRes = await axios.get(`https://lookup.binlist.net/${bin}`, {
-      timeout: 4000, // Short timeout so it doesn't slow down the bot
-      headers: { "Accept-Version": "3" }
-    });
-    if (binRes.data) {
-      result.brand = escapeHTML(binRes.data.scheme?.toUpperCase() || result.brand);
-      result.issuer = escapeHTML(binRes.data.bank?.name?.toUpperCase() || result.issuer);
-      result.country = `${escapeHTML(binRes.data.country?.name?.toUpperCase() || "USA")} ${binRes.data.country?.emoji || "🇺🇸"}`;
-    }
-  } catch (e) {}
-
-  return result;
-}
-
-function formatCardResult(data, userName, userId) {
-  return (
-    `<tg-emoji emoji-id="${data.isApproved ? "6138803821394009204" : "5402104393396931859"}">✨</tg-emoji> 𝐒𝐭𝐚𝐭𝐮𝐬 ➠ ${data.statusText}\n` +
-    `<tg-emoji emoji-id="6138728977293907990">💳</tg-emoji> 𝐂𝐚𝐫𝐝 ➠ <code>${data.cc}</code>\n` +
-    `<tg-emoji emoji-id="6136204644625423818">⚡</tg-emoji> 𝐆𝐚𝐭𝐞𝐰𝐚𝐲 ➠ 𝐒𝐡𝐨𝐩𝐢𝐟𝐲 𝟎.𝟗𝟖 𝐔𝐒𝐃\n` +
-    `<tg-emoji emoji-id="6138961691506907344">⚙️</tg-emoji> 𝐑𝐞𝐬𝐩𝐨𝐧𝐬𝐞 ➠ ${data.responseText}\n` +
-    `━━━━━━━━━━━━━━━━━\n` +
-    `🏦 𝐁𝐫𝐚𝐧𝐝 ➠ ${data.brand}\n` +
-    `🏛 𝐈𝐬𝐬𝐮𝐞𝐫 ➠ ${data.issuer}\n` +
-    `🌍 𝐂𝐨𝐮𝐧𝐭𝐫𝐲 ➠ ${data.country}\n` +
-    `━━━━━━━━━━━━━━━━━\n` +
-    `👤 𝐔𝐬𝐞𝐫 ➠ <a href="tg://user?id=${userId}">${escapeHTML(userName || "User")}</a>\n` +
-    `<tg-emoji emoji-id="6136250085379413636">💎</tg-emoji> 𝐃𝐞𝐯 ➠ @ZeroSpade`
-  );
-}
-
-function sendUserHome(msg) {
-  const caption =
-    `<tg-emoji emoji-id="6138869285285537620">♠️</tg-emoji> 𝑾𝑬𝑳𝑪𝑶𝑴𝑬 𝑻𝑶 <a href="https://t.me/Spade_ChkrBot">𝐒𝐩𝐚𝐝𝐞 𝐂𝐇𝐊𝐑</a>\n` +
-    `━━━━━━━━━━━━━\n` +
-    `<tg-emoji emoji-id="6138532229137049159">🔥</tg-emoji> 𝑾𝑯𝑬𝑹𝑬 𝑳𝑬𝑮𝑬𝑵𝑫𝑺 𝑩𝑼𝑹𝑵 𝑻𝑯𝑹𝑶𝑼𝑮𝑯 𝑭𝑰𝑹𝑬 <tg-emoji emoji-id="6253483549890973859">🔥</tg-emoji>\n` +
-    `𝑮𝑶𝒕 𝒀𝒐𝒖𝒓 𝑭𝒖𝒍𝒍 𝑽𝒂𝒍𝒖𝒆 𝑯𝒆𝒓𝒆\n` +
-    `━━━━━━━━━━━━━\n` +
-    `<tg-emoji emoji-id="5258332798409783582">⚙️</tg-emoji> 𝐕𝐞𝐫𝐬𝐢𝐨𝐧 ~ 𝐯𝟐.𝟎\n` +
-    `━━━━━━━━━━━━━\n` +
-    `<tg-emoji emoji-id="6136205108481890460">👑</tg-emoji> 𝐃𝐞𝐯 ~ <a href="https://t.me/ZeroSpade">𝘚𝘱𝘢𝘥𝘦 • 𝘔𝘪𝘯𝘪𝘴𝘵𝘦𝘳</a> <tg-emoji emoji-id="6086904445906459445">👑</tg-emoji>`;
-
-  const premiumKeyboard = {
-    inline_keyboard: [
-      [
-        {
-          text: " Gᴀᴛᴇs",
-          callback_data: "gate_menu",
-          icon_custom_emoji_id: "6136316288005314906",
-          color: "primary",
-        },
-        {
-          text: " Mᴀss",
-          callback_data: "mass_menu",
-          icon_custom_emoji_id: "6138728977293907990",
-          color: "primary",
-        },
-      ],
-      [
-        {
-          text: " Pʀᴏғɪʟᴇ",
-          callback_data: "profile_menu",
-          icon_custom_emoji_id: "6136250085379413636",
-          color: "primary",
-        },
-        {
-          text: " Tᴏᴏʟs",
-          callback_data: "tools_menu",
-          icon_custom_emoji_id: "6138961691506907344",
-          color: "primary",
-        },
-      ],
-      [
-        {
-          text: " Pʀɪᴄɪɴɢ",
-          callback_data: "pricing_menu",
-          icon_custom_emoji_id: "5424976816530014958",
-          color: "primary",
-        },
-        {
-          text: " OᴡɴᴇR ↗",
-          url: "https://t.me/ZeroSpade",
-          icon_custom_emoji_id: "6136665868278438410",
-          color: "primary",
-        },
-      ],
-    ],
-  };
-
-  bot.sendPhoto(msg.chat.id, "https://i.ibb.co/wFtyhXJY/x.jpg", {
-    caption: caption,
-    parse_mode: "HTML",
-    reply_markup: premiumKeyboard,
-  });
-}
-
-// --- START COMMAND ---
-bot.onText(/^\/start/, async (msg) => {
-  delete userStates[msg.chat.id]; // Reset state
-  await getUser(msg.chat.id, msg.from.first_name);
-
-  if (msg.chat.id === adminId) {
-    const adminText = `<tg-emoji emoji-id="5215399540814781035">👑</tg-emoji> <b>𝐀𝐃𝐌𝐈𝐍 𝐏𝐀𝐍𝐄𝐋</b>\n\nWelcome back, Developer! Choose an option to manage the bot:`;
-    const adminKeyboard = {
-      inline_keyboard: [
-        [{ text: " Users List", callback_data: "admin_users_list" }],
-        [
-          { text: " Manage Users", callback_data: "admin_manage_users" },
-          { text: " Broadcast", callback_data: "admin_broadcast" },
-        ],
-        [{ text: " Generate Redeem", callback_data: "admin_gen_redeem" }],
-        [{ text: " Access User Menu", callback_data: "admin_user_menu" }],
-      ],
-    };
-    return bot.sendMessage(msg.chat.id, adminText, {
-      parse_mode: "HTML",
-      reply_markup: adminKeyboard,
-    });
-  }
-
-  sendUserHome(msg);
-});
-
-bot.onText(/^\/proxy(?:\s*(.*))?/, async (msg, match) => {
-  const chatId = msg.chat.id;
-  await getUser(chatId, msg.from.first_name); 
-
-  let proxyText = match[1] || "";
-  
-  if (msg.reply_to_message) {
-      if (msg.reply_to_message.text) {
-          proxyText = msg.reply_to_message.text;
-      } else if (msg.reply_to_message.document && msg.reply_to_message.document.mime_type === "text/plain") {
-          const fileLink = await bot.getFileLink(msg.reply_to_message.document.file_id);
-          const fileRes = await axios.get(fileLink);
-          proxyText = fileRes.data;
-      }
-  }
-
-  if (!proxyText.trim()) {
-    return bot.sendMessage(chatId, "⚠️ <b>Missing proxy!</b>\n\n<i>Usage: /proxy username:password@host:port</i>\n\n<i>Or reply to a message containing proxies with /proxy</i>", { parse_mode: "HTML" });
-  }
-
-  let statusMsg = await bot.sendMessage(chatId, "⏳ Testing your proxies...", { parse_mode: "HTML" });
-  
-  const candidates = proxyText.split(/[\n\s]+/).map(p => p.trim()).filter(p => p.length > 5);
-  let user = await User.findOne({ chatId });
-  
-  let validAdded = 0;
-  let alreadyMax = false;
-  let workingList = [];
-
-  for (let rawProxy of candidates) {
-      if (user.proxies.length >= 10) {
-          alreadyMax = true;
-          break;
-      }
-      const formatted = formatProxy(rawProxy);
-      if (formatted && !user.proxies.includes(formatted)) {
-          const isLive = await testProxy(formatted);
-          if (isLive) {
-              user.proxies.push(isLive);
-              workingList.push(isLive);
-              validAdded++;
-          }
-      }
-  }
-
-  await user.save();
-
-  let resTxt = `✅ <b>Added ${validAdded} live proxies!</b>\n`;
-  if (alreadyMax) resTxt += `\n⚠️ You reached the max limit of 10 proxies.\n`;
-  if (validAdded === 0 && !alreadyMax) resTxt = `❌ <b>No Working Proxies Found Or They Failed Test.</b>\nEnsure formats are correct.`;
-
-  bot.editMessageText(resTxt, { chat_id: chatId, message_id: statusMsg.message_id, parse_mode: "HTML" });
-});
-
-bot.onText(/^\/myproxy/, async (msg) => {
-  const chatId = msg.chat.id;
-  let user = await getUser(chatId, msg.from.first_name);
-
-  if (!user.proxies || user.proxies.length === 0) {
-    return bot.sendMessage(chatId, "⚠️ You don't have any proxies set.\nUse <code>/proxy IP:PORT:USER:PASS</code> or reply to a list.", { parse_mode: "HTML" });
-  }
-
-  let pList = user.proxies.map((p, i) => {
-      // Mask password
-      let display = p;
-      try {
-          const parts = p.split("://");
-          if (parts.length === 2) {
-              const authHost = parts[1].split("@");
-              if (authHost.length === 2) {
-                  const userPass = authHost[0].split(":");
-                  display = `${parts[0]}://${userPass[0]}:******@${authHost[1]}`;
-              }
-          }
-      } catch (e) {}
-      return `${i + 1}. <code>${display}</code>`;
-  }).join("\n");
-
-  let msgTxt = `🛠 <b>𝐘𝐎𝐔𝐑 𝐏𝐑𝐎𝐗𝐈𝐄𝐒 [${user.proxies.length}/10]</b>\n━━━━━━━━━━━━━━━━━\n${pList}\n\n<i>Use /rproxy [count] to remove.</i>`;
-  bot.sendMessage(chatId, msgTxt, { parse_mode: "HTML" });
-});
-
-bot.onText(/^\/rproxy(?:\s*(.*))?/, async (msg, match) => {
-  const chatId = msg.chat.id;
-  let user = await getUser(chatId, msg.from.first_name);
-
-  if (!user.proxies || user.proxies.length === 0) {
-    return bot.sendMessage(chatId, "⚠️ You don't have any proxy set.", { parse_mode: "HTML" });
-  }
-  
-  let countInput = match[1] ? match[1].trim() : null;
-  let removed = 0;
-
-  if (countInput && !isNaN(countInput)) {
-      let numToRemove = parseInt(countInput);
-      let toRemove = Math.min(numToRemove, user.proxies.length);
-      user.proxies.splice(-toRemove, toRemove); // remove from end
-      removed = toRemove;
-  } else {
-      removed = user.proxies.length;
-      user.proxies = [];
-  }
-
-  await user.save();
-  bot.sendMessage(chatId, `✅ <b>Successfully removed ${removed} proxies.</b>`, { parse_mode: "HTML" });
-});
-
-// --- SINGLE CHECK COMMAND ---
-bot.onText(/^\/sh(?: (.+))?/, async (msg, match) => {
-  delete userStates[msg.chat.id];
-  const chatId = msg.chat.id;
-  const user = await getUser(chatId, msg.from.first_name);
-
-  if (user.isBanned)
-    return bot.sendMessage(
-      chatId,
-      `<tg-emoji emoji-id="5402104393396931859">⚠️</tg-emoji> You are blocked.`,
-      { parse_mode: "HTML" },
-    );
-
-  if (!match[1]) {
-    return bot.sendMessage(
-      chatId,
-      `⚠️ 𝐏𝐥𝐞𝐚𝐬𝐞 𝐩𝐫𝐨𝐯𝐢𝐝𝐞 𝐂𝐂.\nFormat: <code>/sh cc|mm|yy|cvv</code>`,
-      { parse_mode: "HTML" },
-    );
-  }
-
-  if (!(await deductCredits(user, 1))) {
-    return bot.sendMessage(
-      chatId,
-      `💳 <b>Not enough credits!</b> Please buy or redeem credits.\nUse /redeem CODE`,
-      { parse_mode: "HTML" },
-    );
-  }
-
-  const ccInput = match[1].trim();
-  const safeCC = escapeHTML(ccInput);
-
-  const processText =
-    `<tg-emoji emoji-id="5213452215527677338">⏳</tg-emoji> <b>𝐏 𝐑 𝐎 𝐂 𝐄 𝐒 𝐒 𝐈 𝐍 𝐆 . . .</b>\n` +
-    `━━━━━━━━━━━━━━━━━\n` +
-    `<tg-emoji emoji-id="6138728977293907990">💳</tg-emoji> <b>𝐂𝐚𝐫𝐝:</b> <code>${safeCC}</code>\n` +
-    `<tg-emoji emoji-id="6136204644625423818">⚡</tg-emoji> <b>𝐆𝐚𝐭𝐞:</b> 𝐒𝐡𝐨𝐩𝐢𝐟𝐲 𝟎.𝟗𝟖$\n` +
-    `━━━━━━━━━━━━━━━━━\n` +
-    `<i>"𝘎𝘳𝘦𝘢𝘵 𝘵𝘩𝘪𝘯𝘨𝘴 𝘵𝘢𝘬𝘦 𝘵𝘪𝘮𝘦, 𝘭𝘦𝘨𝘦𝘯𝘥."</i>`;
-
-  let processingMsg = await bot.sendMessage(chatId, processText, {
-    parse_mode: "HTML",
-  });
-
-  const cardData = await processCard(ccInput, getRandomProxy(user.proxies));
-
-  if (cardData.isApproved) {
-    user.totalApproved += 1;
-  } else {
-    user.totalDeclined += 1;
-  }
-  await user.save();
-
-  const finalMessage = formatCardResult(
-    cardData,
-    msg.from.first_name,
-    msg.from.id,
-  );
-
-  await bot.editMessageText(finalMessage, {
-    chat_id: chatId,
-    message_id: processingMsg.message_id,
-    parse_mode: "HTML",
-  });
-
-  if (cardData.isApproved && chatId !== adminId) {
-    bot.sendMessage(
-      adminId,
-      `🟢 <b>𝐀𝐩𝐩𝐫𝐨𝐯𝐞𝐝 𝐇𝐢𝐭 𝐁𝐲 <a href="tg://user?id=${chatId}">${escapeHTML(msg.from.first_name)}</a></b>\n━━━━━━━━━\n${finalMessage}`,
-      { parse_mode: "HTML" },
-    );
-  }
-});
-
-// --- MASS CHECK COMMAND VIA TEXT ---
-bot.onText(/^\/shmt/, async (msg) => {
-  bot.sendMessage(
-    msg.chat.id,
-    `<tg-emoji emoji-id="6138961691506907344">⚙️</tg-emoji> <b>𝐒𝐞𝐧𝐝 𝐦𝐞 𝐲𝐨𝐮𝐫 .𝐭𝐱𝐭 𝐟𝐢𝐥𝐞.</b>\n(One CC per line please)`,
-    { parse_mode: "HTML" },
-  );
-  userStates[msg.chat.id] = "WAITING_TXT";
-});
-
-// --- CALLBACK QUERIES (MENUS) ---
-bot.on("callback_query", async (cb) => {
-  const chatId = cb.message.chat.id;
-  const msgId = cb.message.message_id;
-
-  try {
-    if (cb.data === "admin_user_menu") {
-      sendUserHome(cb.message);
-    } else if (cb.data === "gate_menu") {
-      bot.editMessageReplyMarkup(
-        {
-          inline_keyboard: [
-            [
-              {
-                text: " 𝐂𝐡𝐚𝐫𝐠𝐞𝐝",
-                callback_data: "charged_menu",
-                icon_custom_emoji_id: "6136316288005314906",
-                color: "primary",
-              },
-            ],
-          ],
-        },
-        { chat_id: chatId, message_id: msgId },
-      );
-    } else if (cb.data === "charged_menu") {
-      bot.editMessageReplyMarkup(
-        {
-          inline_keyboard: [
-            [
-              {
-                text: " 𝐒𝐡𝐨𝐩𝐢𝐟𝐲",
-                callback_data: "sh_info",
-                icon_custom_emoji_id: "6138961691506907344",
-                color: "primary",
-              },
-            ],
-          ],
-        },
-        { chat_id: chatId, message_id: msgId },
-      );
-    } else if (cb.data === "sh_info") {
-      const shInfoText =
-        `<tg-emoji emoji-id="6136250085379413636">💎</tg-emoji> 𝐆𝐚𝐭𝐞 ➠ 𝐒𝐡𝐨𝐩𝐢𝐟𝐲 𝟏$\n` +
-        `<tg-emoji emoji-id="6138961691506907344">⚙️</tg-emoji> 𝐂𝐨𝐦𝐦𝐚𝐧𝐝 ➠ <code>/sh cc|mm|yy|cvv</code>\n` +
-        `<tg-emoji emoji-id="6255591515544882364">✔️</tg-emoji> 𝐇𝐞𝐚𝐥𝐭𝐡 ➠ 𝟏𝟎𝟎% 𝐀𝐜𝐭𝐢𝐯𝐞\n` +
-        `━━━━━━━━━━━━━━━━━\n` +
-        `<tg-emoji emoji-id="5212920133504212456">🔥</tg-emoji> 𝘗𝘰𝘸𝘦𝘳𝘦𝘥 𝘉𝘺 𝘚𝘱𝘢𝘥𝘦`;
-      bot.sendMessage(chatId, shInfoText, { parse_mode: "HTML" });
-    } else if (cb.data === "mass_menu") {
-      bot.editMessageReplyMarkup(
-        {
-          inline_keyboard: [
-            [
-              {
-                text: " .txt Fɪʟᴇ",
-                callback_data: "mass_txt",
-                icon_custom_emoji_id: "6138728977293907990",
-                color: "primary",
-              },
-            ],
-          ],
-        },
-        { chat_id: chatId, message_id: msgId },
-      );
-    } else if (cb.data === "mass_txt") {
-      userStates[chatId] = "WAITING_TXT";
-      bot.sendMessage(
-        chatId,
-        `<tg-emoji emoji-id="6138961691506907344">⚙️</tg-emoji> <b>𝐒𝐞𝐧𝐝 𝐦𝐞 𝐲𝐨𝐮𝐫 .𝐭𝐱𝐭 𝐟𝐢𝐥𝐞.</b>\n(One CC per line please)`,
-        { parse_mode: "HTML" },
-      );
-    } else if (cb.data === "tools_menu") {
-      const toolsText =
-        `<tg-emoji emoji-id="5219827798125846744">👑</tg-emoji> <b>𝐒𝐏𝐀𝐃𝐄 𝐓𝐎𝐎𝐋𝐒 𝐌𝐄𝐍𝐔</b>\n` +
-        `━━━━━━━━━━━━━━━━━\n` +
-        `<tg-emoji emoji-id="6253672854869511544">✔️</tg-emoji> <code>/sh</code> - 𝐅𝐨𝐫 𝐒𝐡𝐨𝐩𝐢𝐟𝐲 𝟏$\n` +
-        `<tg-emoji emoji-id="6253672854869511544">✔️</tg-emoji> <code>/shmt</code> - 𝐅𝐨𝐫 𝐌𝐚𝐬𝐬 𝐓𝐱𝐭 𝐅𝐢𝐥𝐞\n` +
-        `<tg-emoji emoji-id="6253672854869511544">✔️</tg-emoji> <code>/proxy</code> - 𝐒𝐞𝐭 𝐏𝐫𝐨𝐱𝐲 (IP:PORT:USER:PASS)\n` +
-        `<tg-emoji emoji-id="6253672854869511544">✔️</tg-emoji> <code>/myproxy</code> - 𝐂𝐡𝐞𝐜𝐤 𝐏𝐫𝐨𝐱𝐲\n` +
-        `<tg-emoji emoji-id="6253672854869511544">✔️</tg-emoji> <code>/rproxy</code> - 𝐃𝐞𝐥𝐞𝐭𝐞 𝐏𝐫𝐨𝐱𝐲\n\n` +
-        `<i>Many More Comming Soon..In V2</i> <tg-emoji emoji-id="5212920133504212456">🔥</tg-emoji>`;
-      bot.sendMessage(chatId, toolsText, { parse_mode: "HTML" });
-    } else if (cb.data === "pricing_menu") {
-      const pricingText =
-        `<tg-emoji emoji-id="5215191209131123104">💎</tg-emoji> <b>𝐒𝐏𝐀𝐃𝐄 𝐂𝐇𝐊𝐑 𝐁𝐎𝐓 𝐏𝐑𝐈𝐂𝐈𝐍𝐆</b> <tg-emoji emoji-id="5215191209131123104">💎</tg-emoji>\n` +
-        `━━━━━━━━━━━━━━━━━\n\n` +
-        `<tg-emoji emoji-id="6253656229051109191">✔️</tg-emoji> <b>𝟏,𝟎𝟎𝟎 𝐂𝐫𝐞𝐝𝐢𝐭</b>  $𝟓 \n` +
-        `⏳ <b>𝟕 𝐃𝐚𝐲𝐬 𝐕𝐚𝐥𝐢𝐝𝐢𝐭𝐲</b>\n\n` +
-        `<tg-emoji emoji-id="6253656229051109191">✔️</tg-emoji> <b>𝟐,𝟎𝟎𝟎 𝐂𝐫𝐞𝐝𝐢𝐭</b> $𝟖\n` +
-        `⏳ <b>𝟕 𝐃𝐚𝐲𝐬 𝐕𝐚𝐥𝐢𝐝𝐢𝐭𝐲</b>\n\n` +
-        `<tg-emoji emoji-id="6253656229051109191">✔️</tg-emoji> <b>𝟏𝟎,𝟎𝟎𝟎 𝐂𝐫𝐞𝐝𝐢𝐭𝐬</b> $𝟏𝟓\n` +
-        `⏳ <b>𝟑𝟎 𝐃𝐚𝐲𝐬 𝐕𝐚𝐥𝐢𝐝𝐢𝐭𝐲</b>\n\n` +
-        `━━━━━━━━━━━━━━━━━\n` +
-        `<i>Secure, Fast, and Reliable Checker.</i> <tg-emoji emoji-id="5215399540814781035">👑</tg-emoji>`;
-
-      bot.sendMessage(chatId, pricingText, {
-        parse_mode: "HTML",
-        reply_markup: {
-          inline_keyboard: [
-            [
-              {
-                text: " 𝐂𝐨𝐧𝐭𝐚𝐜𝐭 𝐎𝐰𝐧𝐞𝐫 𝐓𝐨 𝐁𝐮𝐲",
-                url: "https://t.me/ZeroSpade",
-                color: "positive",
-              },
-            ],
-          ],
-        },
-      });
-    } else if (cb.data === "profile_menu") {
-      const user = await getUser(chatId, cb.from.first_name);
-      const total = user.totalApproved + user.totalDeclined;
-      const joinDateStr = new Date(user.joinDate).toLocaleDateString("en-GB", {
-        day: "2-digit",
-        month: "short",
-        year: "numeric",
-      });
-
-      let expiryStr = "No Expiry";
-      if (user.planExpiry) {
-        expiryStr = new Date(user.planExpiry).toLocaleDateString("en-GB", {
-          day: "2-digit",
-          month: "short",
-          year: "numeric",
-        });
-      }
-
-      const profileText =
-        `<tg-emoji emoji-id="6136250085379413636">💎</tg-emoji> <b>𝐘𝐎𝐔𝐑 𝐒𝐏𝐀𝐃𝐄 𝐏𝐑𝐎𝐅𝐈𝐋𝐄</b>\n` +
-        `━━━━━━━━━━━━━━━━━\n` +
-        `<tg-emoji emoji-id="6255561528083221310">✉️</tg-emoji> <b>𝐁𝐨𝐭 𝐉𝐨𝐢𝐧𝐞𝐝 𝐎𝐧:</b> ${joinDateStr}\n` +
-        `<tg-emoji emoji-id="6138728977293907990">💳</tg-emoji> <b>𝐓𝐨𝐭𝐚𝐥 𝐂𝐡𝐞𝐜𝐤𝐞𝐝:</b> ${total}\n` +
-        `━━━━━━━━━━━━\n` +
-        `<tg-emoji emoji-id="6138803821394009204">✨</tg-emoji> <b>𝐀𝐩𝐩𝐫𝐨𝐯𝐞𝐝:</b> ${user.totalApproved}\n` +
-        `<tg-emoji emoji-id="5402104393396931859">❌</tg-emoji> <b>𝐃𝐞𝐜𝐥𝐢𝐧𝐞𝐝:</b> ${user.totalDeclined}\n` +
-        `━━━━━━━━━━━━\n` +
-        `<tg-emoji emoji-id="5215399540814781035">👑</tg-emoji> <b>𝐏𝐥𝐚𝐧:</b> ${escapeHTML(user.planName)}\n` +
-        `<tg-emoji emoji-id="5213452215527677338">⏳</tg-emoji> <b>𝐕𝐚𝐥𝐢𝐝𝐢𝐭𝐲:</b> ${expiryStr}\n` +
-        `<tg-emoji emoji-id="5215191209131123104">💰</tg-emoji> <b>𝐂𝐫𝐞𝐝𝐢𝐭𝐬 𝐋𝐞𝐟𝐭:</b> ${user.credits}\n` +
-        `━━━━━━━━━━━━━━━━━`;
-
-      bot.sendMessage(chatId, profileText, { parse_mode: "HTML" });
-    } else if (cb.data.startsWith("admin_")) {
-      if (chatId !== adminId) return;
-      handleAdminMenu(cb, chatId);
-    }
-  } catch (err) {
-    console.error(err);
-  }
-
-  bot.answerCallbackQuery(cb.id).catch(() => {});
-});
-
-// Admin Sub-menus logic
-async function handleAdminMenu(cb, chatId) {
-  if (cb.data === "admin_users_list") {
-    const users = await User.find({}, "firstName chatId credits planName");
-    const jsonList = JSON.stringify(users, null, 2);
-
-    if (jsonList.length < 4000) {
-      bot.sendMessage(
-        chatId,
-        "<b>Users JSON List:</b>\n<pre>" + escapeHTML(jsonList) + "</pre>",
-        { parse_mode: "HTML" },
-      );
-    } else {
-      const buffer = Buffer.from(jsonList, "utf-8");
-      bot.sendDocument(chatId, buffer, { filename: "users.json" });
-    }
-  } else if (cb.data === "admin_manage_users") {
-    userStates[chatId] = "WAITING_ADMIN_USERID";
-    bot.sendMessage(
-      chatId,
-      "Please enter the Target User's Chat ID to Manage:",
-    );
-  } else if (cb.data === "admin_broadcast") {
-    userStates[chatId] = "WAITING_BROADCAST";
-    bot.sendMessage(
-      chatId,
-      "Please send the message you want to broadcast to all users:",
-    );
-  } else if (cb.data === "admin_gen_redeem") {
-    const keysText = `Select a pack to generate Redeem Code for:`;
-    bot.sendMessage(chatId, keysText, {
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "Trial 100 (1D)", callback_data: "admin_rd_trial" }],
-          [
-            { text: "1,000 Credits (7D)", callback_data: "admin_rd_1k" },
-            { text: "2,000 Credits (7D)", callback_data: "admin_rd_2k" },
-          ],
-          [{ text: "10,000 Credits (30D)", callback_data: "admin_rd_10k" }],
-        ],
-      },
-    });
-  } else if (cb.data.startsWith("admin_rd_")) {
-    let codeLabel = cb.data.replace("admin_rd_", "");
-    let randStr = Math.random().toString(36).substring(2, 7).toUpperCase();
-    let code = "",
-      creds = 0,
-      days = 0,
-      pName = "";
-
-    switch (codeLabel) {
-      case "trial":
-        code = `1D_${randStr}_SPADECHKR`;
-        creds = 100;
-        days = 1;
-        pName = "Trial";
-        break;
-      case "1k":
-        code = `7D_${randStr}_SPADECHKR`;
-        creds = 1000;
-        days = 7;
-        pName = "1k Premium";
-        break;
-      case "2k":
-        code = `7D_${randStr}_SPADECHKR`;
-        creds = 2000;
-        days = 7;
-        pName = "2k Premium";
-        break;
-      case "10k":
-        code = `30D_${randStr}_SPADECHKR`;
-        creds = 10000;
-        days = 30;
-        pName = "10k Elite";
-        break;
-    }
-
-    await Redeem.create({
-      code,
-      credits: creds,
-      daysValid: days,
-      planName: pName,
-    });
-    bot.sendMessage(
-      chatId,
-      `✅ <b>Redeem Code Created!</b>\n\n<code>${code}</code>\n\nPlan: ${pName} (${creds} C / ${days} D)`,
-      { parse_mode: "HTML" },
-    );
-  } else if (cb.data.startsWith("admin_mod_")) {
-    let parts = cb.data.split("_");
-    let action = parts[2];
-    let targetId = parts[3];
-    const user = await User.findOne({ chatId: targetId });
-    if (!user) return bot.sendMessage(chatId, "User not found.");
-
-    let amt = parseInt(parts[4] || "0");
-
-    if (action === "ban") user.isBanned = true;
-    if (action === "unban") user.isBanned = false;
-    if (action === "give") {
-      user.credits += amt;
-      let d = new Date();
-      d.setDate(d.getDate() + (amt >= 10000 ? 30 : 7));
-      user.planExpiry = d;
-      user.planName = amt >= 1000 ? `${amt / 1000}k Premium` : "Admin Granted";
-    }
-    await user.save();
-    bot.sendMessage(chatId, `✅ Success apply ${action} for ${targetId}`);
-  }
-}
-
-// User raw text handler for States
-bot.on("text", async (msg) => {
-  const chatId = msg.chat.id;
-  const text = msg.text;
-
-  if (!text || text.startsWith("/")) return; // Ignore commands
-
-  let state = userStates[chatId];
-  if (state === "WAITING_ADMIN_USERID" && chatId === adminId) {
-    let targetId = text.trim();
-    bot.sendMessage(chatId, `Managing User: ${targetId}`, {
-      reply_markup: {
-        inline_keyboard: [
-          [
-            { text: "Ban User", callback_data: `admin_mod_ban_${targetId}` },
-            { text: "Unban", callback_data: `admin_mod_unban_${targetId}` },
-          ],
-          [
-            {
-              text: "Give 1K (7D)",
-              callback_data: `admin_mod_give_${targetId}_1000`,
-            },
-            {
-              text: "Give 2K (7D)",
-              callback_data: `admin_mod_give_${targetId}_2000`,
-            },
-          ],
-          [
-            {
-              text: "Give 10K (30D)",
-              callback_data: `admin_mod_give_${targetId}_10000`,
-            },
-          ],
-        ],
-      },
-    });
-    delete userStates[chatId];
-  } else if (state === "WAITING_BROADCAST" && chatId === adminId) {
-    delete userStates[chatId];
-    const users = await User.find({ isBanned: false });
-    let sent = 0;
-    bot.sendMessage(chatId, "Sending broadcast, please wait...");
-    for (let u of users) {
-      try {
-        await bot.sendMessage(
-          u.chatId,
-          `📢 <b>BroadCast By Dev</b>\n━━━━━━━━━━━━━━━━━\n${escapeHTML(text)}`,
-          { parse_mode: "HTML" },
-        );
-        sent++;
-      } catch (e) {}
-    }
-    bot.sendMessage(chatId, `✅ Broadcast completed. Sent to ${sent} users.`);
-  }
-});
-
-// Redeem Command
-bot.onText(/^\/redeem (.+)/, async (msg, match) => {
-  const chatId = msg.chat.id;
-  const code = match[1].trim();
-
-  let rd = await Redeem.findOne({ code });
-  if (!rd) return bot.sendMessage(chatId, "❌ Redeem Code Invalid");
-  if (rd.isUsed) return bot.sendMessage(chatId, "❌ Code Already Redeemed");
-
-  rd.isUsed = true;
-  rd.usedBy = chatId;
-  await rd.save();
-
-  let user = await getUser(chatId, msg.from.first_name);
-  user.credits += rd.credits;
-  user.planName = rd.planName;
-
-  let endD = new Date();
-  endD.setDate(endD.getDate() + rd.daysValid);
-  user.planExpiry = endD;
-
-  await user.save();
-
-  const rdText = `<tg-emoji emoji-id="6255910936557653676">🤝</tg-emoji> <b>𝐑𝐞𝐝𝐞𝐞𝐦 𝐒𝐮𝐜𝐜𝐞𝐬𝐬𝐟𝐮𝐥</b>\n━━━━━━━━━━━━━━━━━\n<tg-emoji emoji-id="5215191209131123104">💎</tg-emoji> <b>𝐂𝐫𝐞𝐝𝐢𝐭𝐬 𝐀𝐝𝐝𝐞𝐝:</b> ${rd.credits}\n<tg-emoji emoji-id="5213452215527677338">⏳</tg-emoji> <b>𝐕𝐚𝐥𝐢𝐝 𝐅𝐨𝐫:</b> ${rd.daysValid} Days\n<tg-emoji emoji-id="5215399540814781035">👑</tg-emoji> <b>𝐏𝐥𝐚𝐧:</b> ${rd.planName}\n━━━━━━━━━━━━━━━━━\n<i>Enjoy your seamless checking!</i>`;
-
-  bot.sendMessage(chatId, rdText, { parse_mode: "HTML" });
-});
-
-// --- FAST MASS CHECKER LOGIC (.TXT FILE UPLOAD) ---
-bot.on("document", async (msg) => {
-  const chatId = msg.chat.id;
-  const user = await getUser(chatId, msg.from.first_name);
-
-  if (userStates[chatId] !== "WAITING_TXT") return;
-  delete userStates[chatId];
-
-  if (user.isBanned) return bot.sendMessage(chatId, "⚠️ You are blocked.");
-
-  const mimeType = msg.document.mime_type;
-  const fileName = msg.document.file_name || "";
-
-  if (mimeType !== "text/plain" && !fileName.endsWith(".txt")) {
-    return bot.sendMessage(chatId, "❌ Please upload a valid .txt file only!");
-  }
-
-  const statusMsg = await bot.sendMessage(
-    chatId,
-    `<tg-emoji emoji-id="5213452215527677338">⏳</tg-emoji> <b>𝐃𝐨𝐰𝐧𝐥𝐨𝐚𝐝𝐢𝐧𝐠 𝐟𝐢𝐥𝐞 𝐚𝐧𝐝 𝐬𝐭𝐚𝐫𝐭𝐢𝐧𝐠 𝐌𝐚𝐬𝐬 𝐂𝐡𝐞𝐜𝐤...</b>`,
-    { parse_mode: "HTML" },
-  );
-
-  try {
-    const fileLink = await bot.getFileLink(msg.document.file_id);
-    const fileRes = await axios.get(fileLink);
-    const textData = fileRes.data;
-
-    let lines = textData
-      .split("\n")
-      .map((l) => l.trim())
-      .filter((l) => l.length > 10);
-    if (lines.length === 0) {
-      return bot.editMessageText("❌ No valid CCs found in file.", {
-        chat_id: chatId,
-        message_id: statusMsg.message_id,
-      });
-    }
-
-    // Check Credits
-    if (!(await deductCredits(user, lines.length))) {
-      let lackMsg = `<tg-emoji emoji-id="5402104393396931859">❌</tg-emoji> <b>Insufficient Credits!</b>\nYou have ${user.credits} credits, but file contains ${lines.length} CCs.\nPlease buy or redeem.`;
-      return bot.editMessageText(lackMsg, {
-        chat_id: chatId,
-        message_id: statusMsg.message_id,
-        parse_mode: "HTML",
-      });
-    }
-
-    bot.editMessageText(
-      `<tg-emoji emoji-id="6136204644625423818">⚡</tg-emoji> <b>𝐏𝐫𝐨𝐜𝐞𝐬𝐬𝐢𝐧𝐠 ${lines.length} 𝐜𝐚𝐫𝐝𝐬... 𝐏𝐥𝐞𝐚𝐬𝐞 𝐰𝐚𝐢𝐭.</b>\nApproved hits will be sent directly!`,
-      { chat_id: chatId, message_id: statusMsg.message_id, parse_mode: "HTML" },
-    );
-
-    let approvedCount = 0;
-    let declinedCount = 0;
-
-    // Concurrent Batch Processing for Maximum Speed
-    const concurrencyLimit = 3;
-
-    for (let i = 0; i < lines.length; i += concurrencyLimit) {
-      const chunk = lines.slice(i, i + concurrencyLimit);
-      const promises = chunk.map((cc) => processCard(cc, getRandomProxy(user.proxies)));
-      const results = await Promise.all(promises);
-
-      for (let data of results) {
-        if (data.isApproved) {
-          approvedCount++;
-          const resMsg = formatCardResult(
-            data,
-            msg.from.first_name,
-            msg.from.id,
-          );
-          await bot.sendMessage(chatId, resMsg, { parse_mode: "HTML" });
-
-          if (chatId !== adminId) {
-            bot.sendMessage(
-              adminId,
-              `🟢 <b>𝐌𝐚𝐬𝐬 𝐀𝐩𝐩𝐫𝐨𝐯𝐞𝐝 𝐇𝐢𝐭 𝐁𝐲 <a href="tg://user?id=${chatId}">${escapeHTML(msg.from.first_name)}</a></b>\n━━━━━━━━━\n${resMsg}`,
-              { parse_mode: "HTML" },
-            );
-          }
+        if (mediaUrl) {
+            opts.caption = txt;
+            if (is_video) sentMsg = await bot.sendVideo(cid, mediaUrl, opts);
+            else sentMsg = await bot.sendPhoto(cid, mediaUrl, opts);
         } else {
-          declinedCount++;
+            sentMsg = await bot.sendMessage(cid, txt, opts);
+        }
+        
+        // Naya message ID save karo
+        if (user && sentMsg) {
+            user.last_msg_id = sentMsg.message_id;
+            await usersCol.replaceOne({ id: cid }, user);
+        }
+        return sentMsg ? sentMsg.message_id : null;
+    } catch (e) {
+        console.error("Message Error:", e.message);
+        return null;
+    }
+}
+
+// ==========================================
+// EVENT LISTENER: INCOMING MESSAGES
+// ==========================================
+bot.on('message', async (msg) => {
+    if (!usersCol || !configCol) return; // Wait for DB to connect
+
+    const chatId = msg.chat.id.toString();
+    const fromId = msg.from.id.toString();
+    const text = msg.text || '';
+    const firstName = msg.from.first_name || 'ᴜsᴇʀ';
+    const username = msg.from.username || 'ɴᴏᴜsᴇʀɴᴀᴍᴇ';
+    const isAdmin = (fromId === ADMIN_ID);
+
+    let config = await configCol.findOne({ _id: 'main' });
+    let user = await usersCol.findOne({ id: fromId });
+
+    // NEW USER REGISTRATION
+    if (!user) {
+        user = {
+            id: fromId, name: firstName, username: username,
+            joined: new Date().toISOString().replace(/T/, ' ').replace(/\..+/, ''),
+            state: 'none', last_msg_id: null,
+            history: { approved: 0, pending: 0, total: 0 },
+            active_packs: []
+        };
+        await usersCol.insertOne(user);
+        
+        config.stats.starts++;
+        await configCol.replaceOne({ _id: 'main' }, config);
+        
+        bot.sendMessage(ADMIN_ID, `📣 <b>ɴᴇᴡ ᴜsᴇʀ sᴛᴀʀᴛᴇᴅ ʙᴏᴛ</b>\nɴᴀᴍᴇ: <a href='tg://user?id=${fromId}'>${firstName}</a>\nɪᴅ: <code>${fromId}</code>`, { parse_mode: 'HTML' });
+    }
+
+    const u_state = user.state;
+
+    // 1. PHOTO UPLOAD (SCREENSHOT) HANDLER
+    if (msg.photo && u_state.startsWith('wait_screenshot_')) {
+        const pack = u_state.replace('wait_screenshot_', '');
+        const photoId = msg.photo[msg.photo.length - 1].file_id; // Highest resolution
+        
+        user.state = 'none';
+        user.history.pending++;
+        await usersCol.replaceOne({ id: fromId }, user);
+
+        const admin_txt = `💳 <b>ɴᴇᴡ ᴘᴀʏᴍᴇɴᴛ ʀᴇǫᴜᴇsᴛ</b>\n\n👤 ɴᴀᴍᴇ: ${firstName}\n📛 ᴜsᴇʀɴᴀᴍᴇ: @${username}\n🆔 ɪᴅ: <code>${fromId}</code>\n📦 ᴘᴀᴄᴋ: <b>${categories[pack]}</b>`;
+        const admin_kb = { inline_keyboard: [
+            [{ text: '✅ ᴀᴘᴘʀᴏᴠᴇ', callback_data: `approve_${fromId}_${pack}` }, { text: '❌ ʀᴇᴊᴇᴄᴛ', callback_data: `reject_${fromId}_${pack}` }]
+        ]};
+        
+        await bot.sendPhoto(ADMIN_ID, photoId, { caption: admin_txt, parse_mode: 'HTML', reply_markup: admin_kb });
+        
+        const confirm_txt = `⏳ ᴘᴀʏᴍᴇɴᴛ sᴇɴᴛ ꜰᴏʀ ᴀᴘᴘʀᴏᴠᴀʟ ᴛᴏ ᴀᴅᴍɪɴ\n\n📞 ᴄᴏɴᴛᴀᴄᴛ sᴜᴘᴘᴏʀᴛ: ${config.support}`;
+        await sendCleanMsg(chatId, confirm_txt, { inline_keyboard: [[{ text: '⬅️ ʙᴀᴄᴋ ᴛᴏ ʜᴏᴍᴇ', callback_data: 'home' }]] }, "https://i.ibb.co/1YCk5tj8/x.jpg", false);
+        return;
+    }
+
+    // 2. ADMIN TEXT INPUT HANDLERS
+    if (isAdmin && text !== '' && !text.startsWith('/')) {
+        if (text === '📊 sᴛᴀᴛs') {
+            const userCount = await usersCol.countDocuments();
+            const txt = `📊 <b>ʙᴏᴛ sᴛᴀᴛɪsᴛɪᴄs</b>\n\n👥 ᴛᴏᴛᴀʟ ᴜsᴇʀs: ${userCount}\n▶️ ᴛᴏᴛᴀʟ sᴛᴀʀᴛs: ${config.stats.starts}\n✅ ᴀᴘᴘʀᴏᴠᴇᴅ: ${config.stats.approvals}\n❌ ʀᴇᴊᴇᴄᴛᴇᴅ: ${config.stats.rejections}`;
+            bot.sendMessage(chatId, txt, { parse_mode: 'HTML' });
+            return;
+        }
+        else if (text === '👥 ᴜsᴇʀs') {
+            const allUsers = await usersCol.find({}).toArray();
+            let list = allUsers.map(u => ({ id: u.id, name: u.name, user: "@"+u.username }));
+            for (let i = 0; i < list.length; i += 50) {
+                const chunk = list.slice(i, i + 50);
+                bot.sendMessage(chatId, `<pre>${JSON.stringify(chunk, null, 2)}</pre>`, { parse_mode: 'HTML' });
+            }
+            return;
+        }
+        else if (text === '💰 ᴘʀɪᴄᴇs') {
+            let kb = { inline_keyboard: [] };
+            for (const [k, n] of Object.entries(categories)) {
+                kb.inline_keyboard.push([{ text: `${n} (₹${config.prices[k]})`, callback_data: `edit_price_${k}` }]);
+            }
+            bot.sendMessage(chatId, "💰 <b>ᴇᴅɪᴛ ᴘʀɪᴄᴇs</b>\nsᴇʟᴇᴄᴛ ᴄᴀᴛᴇɢᴏʀʏ:", { parse_mode: 'HTML', reply_markup: kb });
+            return;
+        }
+        else if (text === '🔗 ʟɪɴᴋs') {
+            let kb = { inline_keyboard: [] };
+            for (const [k, n] of Object.entries(categories)) {
+                kb.inline_keyboard.push([{ text: n, callback_data: `edit_link_${k}` }]);
+            }
+            bot.sendMessage(chatId, "🔗 <b>ᴇᴅɪᴛ ʟɪɴᴋs</b>\nsᴇʟᴇᴄᴛ ᴄᴀᴛᴇɢᴏʀʏ:", { parse_mode: 'HTML', reply_markup: kb });
+            return;
+        }
+        else if (text === '💳 ᴜᴘɪ') {
+            user.state = 'wait_upi_id'; await usersCol.replaceOne({ id: chatId }, user);
+            bot.sendMessage(chatId, `💳 ᴄᴜʀʀᴇɴᴛ ᴜᴘɪ: <code>${config.upi.id}</code>\n\nsᴇɴᴅ ɴᴇᴡ <b>ᴜᴘɪ ɪᴅ</b>:`, { parse_mode: 'HTML' });
+            return;
+        }
+        else if (text === '📞 sᴜᴘᴘᴏʀᴛ ɪᴅ') {
+            user.state = 'wait_support'; await usersCol.replaceOne({ id: chatId }, user);
+            bot.sendMessage(chatId, `📞 ᴄᴜʀʀᴇɴᴛ sᴜᴘᴘᴏʀᴛ: <code>${config.support}</code>\n\nsᴇɴᴅ ɴᴇᴡ <b>sᴜᴘᴘᴏʀᴛ ᴜsᴇʀɴᴀᴍᴇ</b> (@username):`, { parse_mode: 'HTML' });
+            return;
+        }
+        else if (text === '📢 ʙʀᴏᴀᴅᴄᴀsᴛ') {
+            user.state = 'wait_broadcast'; await usersCol.replaceOne({ id: chatId }, user);
+            bot.sendMessage(chatId, "📢 sᴇɴᴅ ᴍᴇssᴀɢᴇ/ᴘʜᴏᴛᴏ/ᴠɪᴅᴇᴏ ᴛᴏ ʙʀᴏᴀᴅᴄᴀsᴛ:");
+            return;
+        }
+        else if (text === '🎬 ᴠɪᴅᴇᴏs') {
+            const kb = { inline_keyboard: [
+                [{ text: '➕ ᴀᴅᴅ ᴡᴇʟᴄᴏᴍᴇ (1)', callback_data: 'add_vid_welcome' }, { text: '🗑 ʀᴇᴍ ᴡᴇʟᴄᴏᴍᴇ', callback_data: 'rem_vid_welcome' }],
+                [{ text: '➕ ᴀᴅᴅ ᴀꜰᴛᴇʀ (3)', callback_data: 'add_vid_after' }, { text: '🗑 ʀᴇᴍ ᴀꜰᴛᴇʀ', callback_data: 'rem_vid_after' }],
+                [{ text: '➕ ᴀᴅᴅ ᴅᴇᴍᴏs (8)', callback_data: 'add_vid_demo' }, { text: '🗑 ʀᴇᴍ ᴅᴇᴍᴏs', callback_data: 'rem_vid_demo' }]
+            ]};
+            bot.sendMessage(chatId, "🎬 <b>ᴠɪᴅᴇᴏ ᴍᴀɴᴀɢᴇʀ</b>", { parse_mode: 'HTML', reply_markup: kb });
+            return;
         }
 
-        // Track total hits
-        let u = await User.findOne({ chatId });
-        if (data.isApproved) u.totalApproved++;
-        else u.totalDeclined++;
-        await u.save();
-      }
+        // STATE PROCESSING
+        if (u_state === 'wait_broadcast') {
+            bot.sendMessage(ADMIN_ID, "⏳ ʙʀᴏᴀᴅᴄᴀsᴛ sᴛᴀʀᴛᴇᴅ...");
+            const allUsers = await usersCol.find({}).toArray();
+            let count = 0;
+            for (const u of allUsers) {
+                try {
+                    await bot.sendMessage(u.id, text, { parse_mode: 'HTML' });
+                    count++;
+                } catch(e) {}
+                await delay(35); // 35ms sleep limits flood
+            }
+            user.state = 'none'; await usersCol.replaceOne({ id: fromId }, user);
+            bot.sendMessage(ADMIN_ID, `✅ ʙʀᴏᴀᴅᴄᴀsᴛ ᴄᴏᴍᴘʟᴇᴛᴇᴅ ᴛᴏ ${count} ᴜsᴇʀs!`);
+            return;
+        }
+        else if (u_state === 'wait_support') {
+            config.support = text; await configCol.replaceOne({ _id: 'main' }, config);
+            user.state = 'none'; await usersCol.replaceOne({ id: fromId }, user);
+            bot.sendMessage(ADMIN_ID, "✅ sᴜᴘᴘᴏʀᴛ ᴜsᴇʀɴᴀᴍᴇ ᴜᴘᴅᴀᴛᴇᴅ!");
+            return;
+        }
+        else if (u_state.startsWith('wait_price_') && !isNaN(text)) {
+            const pack = u_state.replace('wait_price_', '');
+            config.prices[pack] = parseInt(text); await configCol.replaceOne({ _id: 'main' }, config);
+            user.state = 'none'; await usersCol.replaceOne({ id: fromId }, user);
+            bot.sendMessage(ADMIN_ID, `✅ ᴘʀɪᴄᴇ ᴜᴘᴅᴀᴛᴇᴅ ᴛᴏ ₹${text}!`);
+            return;
+        }
+        else if (u_state.startsWith('wait_link_')) {
+            const pack = u_state.replace('wait_link_', '');
+            config.links[pack] = text; await configCol.replaceOne({ _id: 'main' }, config);
+            user.state = 'none'; await usersCol.replaceOne({ id: fromId }, user);
+            bot.sendMessage(ADMIN_ID, "✅ ʟɪɴᴋ ᴜᴘᴅᴀᴛᴇᴅ sᴜᴄᴄᴇssꜰᴜʟʟʏ!");
+            return;
+        }
+        else if (u_state === 'wait_upi_id') {
+            config.upi.id = text; await configCol.replaceOne({ _id: 'main' }, config);
+            user.state = 'wait_upi_name'; await usersCol.replaceOne({ id: fromId }, user);
+            bot.sendMessage(ADMIN_ID, "✅ ᴜᴘɪ ɪᴅ sᴀᴠᴇᴅ.\n\nsᴇɴᴅ ɴᴇᴡ <b>ᴜᴘɪ ɴᴀᴍᴇ</b>:", { parse_mode: 'HTML' });
+            return;
+        }
+        else if (u_state === 'wait_upi_name') {
+            config.upi.name = text; await configCol.replaceOne({ _id: 'main' }, config);
+            user.state = 'none'; await usersCol.replaceOne({ id: fromId }, user);
+            bot.sendMessage(ADMIN_ID, "✅ ᴜᴘɪ ᴘʀᴏꜰɪʟᴇ ᴄᴏᴍᴘʟᴇᴛᴇʟʏ ᴜᴘᴅᴀᴛᴇᴅ!");
+            return;
+        }
     }
 
-    const finalMsg = `<tg-emoji emoji-id="6138803821394009204">✨</tg-emoji> <b>𝐌𝐚𝐬𝐬 𝐂𝐡𝐞𝐜𝐤 𝐂𝐨𝐦𝐩𝐥𝐞𝐭𝐞!</b>\n━━━━━━━━━━━━━━━━━\n<tg-emoji emoji-id="6253672854869511544">✔️</tg-emoji> <b>Approved:</b> ${approvedCount}\n<tg-emoji emoji-id="5402104393396931859">❌</tg-emoji> <b>Declined:</b> ${declinedCount}\n━━━━━━━━━━━━━━━━━\n<tg-emoji emoji-id="5215399540814781035">👑</tg-emoji> <b>Dev: @ZeroSpade</b>`;
+    // 3. ADMIN VIDEO UPLOAD HANDLER
+    if (isAdmin && msg.video && u_state.startsWith('wait_vid_')) {
+        const type = u_state.replace('wait_vid_', '');
+        const vid_id = msg.video.file_id;
+        const limitMap = { welcome: 1, after: 3, demo: 8 };
+        const limit = limitMap[type];
+        const type_key = (type === 'after') ? 'after_welcome' : type;
+        
+        if (config.videos[type_key].length >= limit) {
+            bot.sendMessage(ADMIN_ID, `⚠️ ʟɪᴍɪᴛ ʀᴇᴀᴄʜᴇᴅ ꜰᴏʀ ${type} (${limit}). ᴘʟᴇᴀsᴇ ʀᴇᴍᴏᴠᴇ ᴏʟᴅ ᴠɪᴅᴇᴏs ꜰɪʀsᴛ.`);
+        } else {
+            config.videos[type_key].push(vid_id); await configCol.replaceOne({ _id: 'main' }, config);
+            user.state = 'none'; await usersCol.replaceOne({ id: fromId }, user);
+            bot.sendMessage(ADMIN_ID, `✅ ᴠɪᴅᴇᴏ ᴀᴅᴅᴇᴅ ᴛᴏ ${type}! (${config.videos[type_key].length}/${limit})`);
+        }
+        return;
+    }
 
-    bot.sendMessage(chatId, finalMsg, { parse_mode: "HTML" });
-    bot.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
-  } catch (error) {
-    console.error("Mass check error:", error);
-    bot.sendMessage(chatId, "❌ Error processing mass check file.");
-  }
+    // 4. START COMMAND
+    if (text === '/start' || text === '/admin') {
+        user.state = 'none'; await usersCol.replaceOne({ id: fromId }, user);
+
+        if (isAdmin) {
+            const txt = "⚜️ <b>ᴡᴇʟᴄᴏᴍᴇ ᴀᴅᴍɪɴ ᴍᴀsᴛᴇʀ!</b>\n\nᴀᴀᴘᴋᴀ ᴍᴀsᴛᴇʀ ᴘᴀɴᴇʟ ʀᴇᴀᴅʏ ʜᴀɪ. ɴᴇᴇᴄʜᴇ ᴅɪʏᴇ ɢᴀʏᴇ ʙᴜᴛᴛᴏɴs sᴇ ʙᴏᴛ ᴄᴏɴᴛʀᴏʟ ᴋᴀʀᴇɪɴ:";
+            const admin_keyboard = {
+                keyboard: [
+                    [{ text: '📊 sᴛᴀᴛs' }, { text: '👥 ᴜsᴇʀs' }],
+                    [{ text: '💰 ᴘʀɪᴄᴇs' }, { text: '🔗 ʟɪɴᴋs' }],
+                    [{ text: '💳 ᴜᴘɪ' }, { text: '📞 sᴜᴘᴘᴏʀᴛ ɪᴅ' }],
+                    [{ text: '📢 ʙʀᴏᴀᴅᴄᴀsᴛ' }, { text: '🎬 ᴠɪᴅᴇᴏs' }]
+                ],
+                resize_keyboard: true,
+                is_persistent: true
+            };
+            bot.sendMessage(chatId, txt, { parse_mode: 'HTML', reply_markup: admin_keyboard });
+            return;
+        } else {
+            // Normal User
+            const welcomeText = `👋 ʜᴇʟʟᴏ, <b>${firstName}</b>!\n\n⭐️ ᴡᴇʟᴄᴏᴍᴇ ᴛᴏ ᴘʀᴇᴍɪᴜᴍ ʙᴏᴛ\n\n━━━━━━━━━━━━━━━━━\n⚜️ ᴘʀᴇᴍɪᴜᴍ ᴘʀɪᴄᴇ: ₹49 - ₹149\n💳 ᴘʟᴀɴs: 6 ᴘʟᴀɴs ᴀᴠᴀɪʟᴀʙʟᴇ\n━━━━━━━━━━━━━━━━━\n\n🔒 ᴘʀᴇᴍɪᴜᴍ ᴄᴏɴᴛᴇɴᴛ ᴀᴄᴄᴇss ᴋᴀʀɴᴇ ᴋᴇ ʟɪʏᴇ ᴘʀᴇᴍɪᴜᴍ ʟᴏ!`;
+            
+            const kb = { inline_keyboard: [
+                [{ text: '🛒 ʙᴜʏ ᴘʀᴇᴍɪᴜᴍ', callback_data: 'buy_premium' }],
+                [{ text: '💎 ᴍʏ ᴘʀᴇᴍɪᴜᴍs 🥵', callback_data: 'my_premiums' }],
+                [{ text: '👤 ᴍʏ ᴘʀᴏꜰɪʟᴇ', callback_data: 'my_profile' }],
+                [{ text: '👀 ᴠɪᴇᴡ ᴅᴇᴍᴏ', callback_data: 'view_demo_0' }]
+            ]};
+            
+            const vid = config.videos.welcome.length > 0 ? config.videos.welcome[0] : null;
+            const sent_id = await sendCleanMsg(chatId, welcomeText, kb, vid, !!vid);
+            
+            if (config.videos.after_welcome.length > 0 && sent_id) {
+                for (const v of config.videos.after_welcome) {
+                    await bot.sendVideo(chatId, v, { reply_to_message_id: sent_id });
+                }
+            }
+            return;
+        }
+    }
 });
 
-// --- ADMIN COMMAND: ADD SITE ---
-bot.onText(/^\/addsite (.+)/, async (msg, match) => {
-  try {
-    if (msg.chat.id !== adminId) return;
-    let url = match[1].trim();
-    if (!url.startsWith("http")) url = "https://" + url;
-    if (!url.endsWith("/")) url = url + "/";
-    await Config.findOneAndUpdate(
-      { key: "main_config" },
-      { shopifySiteUrl: url },
-      { upsert: true },
-    );
-    bot.sendMessage(msg.chat.id, `✅ Site updated to: ${url}`);
-  } catch (error) {}
+// ==========================================
+// EVENT LISTENER: CALLBACK QUERIES
+// ==========================================
+bot.on('callback_query', async (query) => {
+    bot.answerCallbackQuery(query.id); // Stops loading circle immediately
+
+    const chatId = query.message.chat.id.toString();
+    const fromId = query.from.id.toString();
+    const data = query.data;
+    const msgId = query.message.message_id;
+    const firstName = query.from.first_name || 'ᴜsᴇʀ';
+    const username = query.from.username || 'ɴᴏᴜsᴇʀɴᴀᴍᴇ';
+    const isAdmin = (fromId === ADMIN_ID);
+
+    let config = await configCol.findOne({ _id: 'main' });
+    let user = await usersCol.findOne({ id: fromId });
+    if (!user) return; // Failsafe
+
+    // --- ADMIN CALLBACKS ---
+    if (isAdmin) {
+        if (data.startsWith('edit_price_')) {
+            const pack = data.replace('edit_price_', '');
+            user.state = `wait_price_${pack}`; await usersCol.replaceOne({ id: chatId }, user);
+            bot.sendMessage(ADMIN_ID, `ᴇɴᴛᴇʀ ɴᴇᴡ ᴘʀɪᴄᴇ ꜰᴏʀ <b>${categories[pack]}</b> (ɴᴜᴍʙᴇʀs ᴏɴʟʏ):`, { parse_mode: 'HTML' });
+            return;
+        }
+        else if (data.startsWith('edit_link_')) {
+            const pack = data.replace('edit_link_', '');
+            user.state = `wait_link_${pack}`; await usersCol.replaceOne({ id: chatId }, user);
+            bot.sendMessage(ADMIN_ID, `sᴇɴᴅ ᴘʀɪᴠᴀᴛᴇ ʟɪɴᴋ ꜰᴏʀ <b>${categories[pack]}</b>:`, { parse_mode: 'HTML' });
+            return;
+        }
+        else if (data.startsWith('add_vid_')) {
+            const type = data.replace('add_vid_', '');
+            user.state = `wait_vid_${type}`; await usersCol.replaceOne({ id: chatId }, user);
+            bot.sendMessage(ADMIN_ID, `sᴇɴᴅ ᴠɪᴅᴇᴏ ꜰᴏʀ <b>${type}</b>:`);
+            return;
+        }
+        else if (data.startsWith('rem_vid_')) {
+            const type = data.replace('rem_vid_', '');
+            const type_key = (type === 'after') ? 'after_welcome' : type;
+            config.videos[type_key] = []; await configCol.replaceOne({ _id: 'main' }, config);
+            bot.sendMessage(ADMIN_ID, `ᴄʟᴇᴀʀᴇᴅ ${type} ᴠɪᴅᴇᴏs!`);
+            return;
+        }
+        
+        // APPROVE / REJECT
+        if (data.startsWith('approve_')) {
+            const parts = data.split('_');
+            const uid = parts[1], pack = parts[2];
+            
+            let targetUser = await usersCol.findOne({ id: uid });
+            if (targetUser) {
+                if (targetUser.history.pending > 0) targetUser.history.pending--;
+                targetUser.history.approved++; targetUser.history.total++;
+                if (!targetUser.active_packs.includes(pack)) targetUser.active_packs.push(pack);
+                await usersCol.replaceOne({ id: uid }, targetUser);
+            }
+            
+            config.stats.approvals++; await configCol.replaceOne({ _id: 'main' }, config);
+
+            // Update Admin Message
+            bot.editMessageCaption(`✅ ᴀᴘᴘʀᴏᴠᴇᴅ ꜰᴏʀ <code>${uid}</code> (${categories[pack]})`, { chat_id: ADMIN_ID, message_id: msgId, parse_mode: 'HTML' });
+            
+            // Send Success to User
+            const txt = `✅ ᴘᴀʏᴍᴇɴᴛ sᴜᴄᴄᴇssꜰᴜʟ\n\n📦 ᴘʟᴀɴ: ${categories[pack]}\n💰 ᴘᴀɪᴅ: ₹${config.prices[pack]}\n\n👇 ᴄʟɪᴄᴋ ʟɪɴᴋ ʙᴇʟᴏᴡ ᴛᴏ ᴊᴏɪɴ`;
+            const kb = { inline_keyboard: [[{ text: '🔗 ᴊᴏɪɴ ɴᴏᴡ', url: config.links[pack] }]] };
+            await sendCleanMsg(uid, txt, kb, "https://i.ibb.co/7dh0gnf4/x.jpg", false);
+            return;
+        }
+        else if (data.startsWith('reject_')) {
+            const parts = data.split('_');
+            const uid = parts[1], pack = parts[2];
+            
+            let targetUser = await usersCol.findOne({ id: uid });
+            if (targetUser) {
+                if (targetUser.history.pending > 0) targetUser.history.pending--;
+                await usersCol.replaceOne({ id: uid }, targetUser);
+            }
+            
+            config.stats.rejections++; await configCol.replaceOne({ _id: 'main' }, config);
+
+            // Update Admin Message
+            bot.editMessageCaption(`❌ ʀᴇᴊᴇᴄᴛᴇᴅ ꜰᴏʀ <code>${uid}</code>`, { chat_id: ADMIN_ID, message_id: msgId, parse_mode: 'HTML' });
+            
+            // Send Fail to User
+            const txt = `❌ ᴘᴀʏᴍᴇɴᴛ ꜰᴀɪʟᴇᴅ\n\n⚠️ ʏᴏᴜʀ ᴘᴀʏᴍᴇɴᴛ ᴡᴀs ʀᴇᴊᴇᴄᴛᴇᴅ ʙʏ ᴀᴅᴍɪɴ.\n\n📞 ᴄᴏɴᴛᴀᴄᴛ sᴜᴘᴘᴏʀᴛ: ${config.support}`;
+            const kb = { inline_keyboard: [[{ text: '⬅️ ʙᴀᴄᴋ ᴛᴏ ʜᴏᴍᴇ', callback_data: 'home' }]] };
+            await sendCleanMsg(uid, txt, kb, "https://i.ibb.co/MkV55Kdk/x.jpg", false);
+            return;
+        }
+    }
+
+    // --- USER CALLBACKS ---
+    if (data === 'home') {
+        user.state = 'none'; await usersCol.replaceOne({ id: fromId }, user);
+        const welcomeText = `👋 ʜᴇʟʟᴏ, <b>${firstName}</b>!\n\n⭐️ ᴡᴇʟᴄᴏᴍᴇ ᴛᴏ ᴘʀᴇᴍɪᴜᴍ ʙᴏᴛ\n\n━━━━━━━━━━━━━━━━━\n⚜️ ᴘʀᴇᴍɪᴜᴍ ᴘʀɪᴄᴇ: ₹49 - ₹149\n💳 ᴘʟᴀɴs: 6 ᴘʟᴀɴs ᴀᴠᴀɪʟᴀʙʟᴇ\n━━━━━━━━━━━━━━━━━\n\n🔒 ᴘʀᴇᴍɪᴜᴍ ᴄᴏɴᴛᴇɴᴛ ᴀᴄᴄᴇss ᴋᴀʀɴᴇ ᴋᴇ ʟɪʏᴇ ᴘʀᴇᴍɪᴜᴍ ʟᴏ!`;
+        const kb = { inline_keyboard: [
+            [{ text: '🛒 ʙᴜʏ ᴘʀᴇᴍɪᴜᴍ', callback_data: 'buy_premium' }],
+            [{ text: '💎 ᴍʏ ᴘʀᴇᴍɪᴜᴍs 🥵', callback_data: 'my_premiums' }],
+            [{ text: '👤 ᴍʏ ᴘʀᴏꜰɪʟᴇ', callback_data: 'my_profile' }],
+            [{ text: '👀 ᴠɪᴇᴡ ᴅᴇᴍᴏ', callback_data: 'view_demo_0' }]
+        ]};
+        const vid = config.videos.welcome.length > 0 ? config.videos.welcome[0] : null;
+        await sendCleanMsg(chatId, welcomeText, kb, vid, !!vid);
+        return;
+    }
+
+    else if (data === 'buy_premium') {
+        let txt = "⚜️ ᴘʀᴇᴍɪᴜᴍ ᴘʟᴀɴs\n\n━━━━━━━━━━━━━━━━━\n";
+        for (const [key, name] of Object.entries(categories)) {
+            txt += `🔘 <b>${name}</b>\n   💰 ᴘʀɪᴄᴇ: ₹${config.prices[key]}\n   ⏳ ᴠᴀʟɪᴅɪᴛʏ: 30 ᴅᴀʏs\n\n`;
+        }
+        txt += "━━━━━━━━━━━━━━━━━\n👈 sᴇʟᴇᴄᴛ ʏᴏᴜʀ ᴘʟᴀɴ ʙᴇʟᴏᴡ";
+
+        let kb = { inline_keyboard: [] };
+        for (const [key, name] of Object.entries(categories)) {
+            kb.inline_keyboard.push([{ text: `${name} - ₹${config.prices[key]}`, callback_data: `pay_${key}` }]);
+        }
+        kb.inline_keyboard.push([{ text: '⬅️ ʙᴀᴄᴋ ᴛᴏ ʜᴏᴍᴇ', callback_data: 'home' }]);
+        await sendCleanMsg(chatId, txt, kb);
+        return;
+    }
+
+    else if (data.startsWith('pay_')) {
+        const pack = data.replace('pay_', '');
+        const price = config.prices[pack];
+        const plan_name = categories[pack];
+        const upi_id = config.upi.id;
+        const upi_name = encodeURIComponent(config.upi.name);
+        
+        const upi_link = `upi://pay?pa=${upi_id}&pn=${upi_name}&am=${price}&cu=INR`;
+        const qr_url = `https://quickchart.io/qr?size=300x300&text=${encodeURIComponent(upi_link)}`;
+
+        const txt = `📲 ᴜᴘɪ ᴘᴀʏᴍᴇɴᴛ\n\n━━━━━━━━━━━━━━━━━\n📦 ᴘʟᴀɴ: <b>${plan_name}</b>\n💰 ᴀᴍᴏᴜɴᴛ: ₹${price}\n⏳ ᴠᴀʟɪᴅɪᴛʏ: 30 ᴅᴀʏs\n━━━━━━━━━━━━━━━━━\n\n👤 ɴᴀᴍᴇ: ${decodeURIComponent(upi_name)}\n📱 ᴜᴘɪ ɪᴅ: <code>${upi_id}</code>\n\n📋 sᴛᴇᴘs:\n1️⃣ ᴜᴘᴀʀ Qʀ ᴄᴏᴅᴇ sᴄᴀɴ ᴋᴀʀᴏ\n2️⃣ ₹${price} ᴀᴍᴏᴜɴᴛ ᴀᴜʀ ɴᴏᴛᴇ ᴀᴜᴛᴏ-ꜰɪʟʟ ʜᴏɢᴀ\n3️⃣ ᴘɪɴ ᴅᴀᴀʟᴋᴇ ᴘᴀʏᴍᴇɴᴛ ᴄᴏᴍᴘʟᴇᴛᴇ ᴋᴀʀᴏ\n4️⃣ sᴄʀᴇᴇɴsʜᴏᴛ ʟᴏ ᴀᴜʀ ᴘᴀʏᴍᴇɴᴛ ᴅᴏɴᴇ ✅ ᴅᴀʙᴀᴏ`;
+
+        const kb = { inline_keyboard: [
+            [{ text: '✅ ᴘᴀʏᴍᴇɴᴛ ᴅᴏɴᴇ', callback_data: `check_pay_${pack}` }],
+            [{ text: '❌ ᴄᴀɴᴄᴇʟ', callback_data: 'buy_premium' }]
+        ]};
+        
+        await sendCleanMsg(chatId, txt, kb, qr_url, false);
+        return;
+    }
+
+    else if (data.startsWith('check_pay_')) {
+        const pack = data.replace('check_pay_', '');
+        user.state = `wait_screenshot_${pack}`; await usersCol.replaceOne({ id: fromId }, user);
+
+        const txt = "📸 ᴘᴀʏᴍᴇɴᴛ sᴄʀᴇᴇɴsʜᴏᴛ ʙʜᴇᴊᴏ\n\n✅ ᴜᴘɪ ᴘᴀʏᴍᴇɴᴛ ᴋᴀʀɴᴇ ᴋᴇ ʙᴀᴀᴅ sᴄʀᴇᴇɴsʜᴏᴛ ʏᴀʜᴀɴ ʙʜᴇᴊᴏ.\n\n⚠️ sɪʀꜰ ɪᴍᴀɢᴇ/sᴄʀᴇᴇɴsʜᴏᴛ ᴀᴄᴄᴇᴘᴛ ʜᴏɢᴀ";
+        await sendCleanMsg(chatId, txt, { inline_keyboard: [[{ text: '❌ ᴄᴀɴᴄᴇʟ', callback_data: 'buy_premium' }]] });
+        return;
+    }
+
+    else if (data === 'my_profile') {
+        const hist = user.history;
+        const status = user.active_packs.length > 0 ? "✅ ᴀᴄᴛɪᴠᴇ" : "❌ ɴᴏᴛ ᴀᴄᴛɪᴠᴇ";
+        const txt = `👤 ᴍʏ ᴘʀᴏꜰɪʟᴇ\n\n━━━━━━━━━━━━━━━━━\n🙍 ɴᴀᴍᴇ: ${firstName}\n📛 ᴜsᴇʀɴᴀᴍᴇ: @${username}\n🆔 ɪᴅ: <code>${fromId}</code>\n📅 ᴊᴏɪɴᴇᴅ: ${user.joined}\n━━━━━━━━━━━━━━━━━\n💎 ᴘʀᴇᴍɪᴜᴍ sᴛᴀᴛᴜs: ${status}\n━━━━━━━━━━━━━━━━━\n💳 ᴘᴀʏᴍᴇɴᴛ ʜɪsᴛᴏʀʏ:\n   ✅ ᴀᴘᴘʀᴏᴠᴇᴅ: ${hist.approved}\n   ⏳ ᴘᴇɴᴅɪɴɢ: ${hist.pending}\n   📊 ᴛᴏᴛᴀʟ: ${hist.total}\n━━━━━━━━━━━━━━━━━`;
+        await sendCleanMsg(chatId, txt, { inline_keyboard: [[{ text: '⬅️ ʙᴀᴄᴋ ᴛᴏ ʜᴏᴍᴇ', callback_data: 'home' }]] });
+        return;
+    }
+
+    else if (data === 'my_premiums') {
+        const active = user.active_packs;
+        if (active.length === 0) {
+            const txt = "💎 ᴍʏ ᴘʀᴇᴍɪᴜᴍs 🥵\n\n━━━━━━━━━━━━━━━━━\n❌ ᴀᴀᴘᴋᴇ ᴘᴀᴀs ᴋᴏɪ ᴀᴄᴛɪᴠᴇ ᴘʀᴇᴍɪᴜᴍ ɴᴀʜɪ ʜᴀɪ!\n\nᴘʀᴇᴍɪᴜᴍ ʟᴇɴᴇ ᴋᴇ ʟɪʏᴇ ɢᴇᴛ ᴘʀᴇᴍɪᴜᴍ ʙᴜᴛᴛᴏɴ ᴅᴀʙᴀᴏ.\n━━━━━━━━━━━━━━━━━";
+            const kb = { inline_keyboard: [[{ text: '🛒 ɢᴇᴛ ᴘʀᴇᴍɪᴜᴍ', callback_data: 'buy_premium' }], [{ text: '⬅️ ʙᴀᴄᴋ', callback_data: 'home' }]] };
+            await sendCleanMsg(chatId, txt, kb);
+        } else {
+            let txt = "💎 ᴍʏ ᴘʀᴇᴍɪᴜᴍs 🥵\n\n━━━━━━━━━━━━━━━━━\n✅ ᴀᴄᴛɪᴠᴇ ᴘᴀᴄᴋs:\n\n";
+            for (const p of active) txt += `⚜️ ${categories[p]}\n`;
+            txt += "━━━━━━━━━━━━━━━━━";
+            const kb = { inline_keyboard: [[{ text: '⬅️ ʙᴀᴄᴋ', callback_data: 'home' }]] };
+            await sendCleanMsg(chatId, txt, kb);
+        }
+        return;
+    }
+
+    else if (data.startsWith('view_demo_')) {
+        const index = parseInt(data.replace('view_demo_', ''));
+        const demo_vids = config.videos.demo;
+        
+        if (demo_vids.length === 0) {
+            await sendCleanMsg(chatId, "⚠️ ɴᴏ ᴅᴇᴍᴏs ᴀᴠᴀɪʟᴀʙʟᴇ ʏᴇᴛ. ᴄʜᴇᴄᴋ ʙᴀᴄᴋ ʟᴀᴛᴇʀ!", { inline_keyboard: [[{ text: '⬅️ ʙᴀᴄᴋ', callback_data: 'home' }]] });
+            return;
+        }
+        
+        let kb = { inline_keyboard: [] };
+        let nav = [];
+        if (index > 0) nav.push({ text: '⬅️ ᴘʀᴇᴠɪᴏᴜs', callback_data: `view_demo_${index - 1}` });
+        if (index < demo_vids.length - 1) nav.push({ text: 'ɴᴇxᴛ ➡️', callback_data: `view_demo_${index + 1}` });
+        if (nav.length > 0) kb.inline_keyboard.push(nav);
+        kb.inline_keyboard.push([{ text: '🛒 ɢᴇᴛ ᴘʀᴇᴍɪᴜᴍ', callback_data: 'buy_premium' }]);
+        kb.inline_keyboard.push([{ text: '⬅️ ʜᴏᴍᴇ', callback_data: 'home' }]);
+
+        await sendCleanMsg(chatId, `👀 ᴠɪᴇᴡ ᴅᴇᴍᴏ ${index + 1}/${demo_vids.length}`, kb, demo_vids[index], true);
+        return;
+    }
 });
+
+// Error handling to prevent crashes
+bot.on("polling_error", (err) => console.log("Polling Error:", err.message));
